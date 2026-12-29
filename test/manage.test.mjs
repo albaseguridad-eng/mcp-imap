@@ -176,6 +176,52 @@ describe('manage', () => {
     assert.ok(await store.authenticate('bob', 'bobs password'));
   });
 
+  test('lists the connected applications of every user without tokens or hashes', async () => {
+    await save();
+    const connections = async (username = 'bob') => (await manage(store, { action: 'list' })).users.find((u) => u.username === username).connections;
+    const grant = (clientId, userId = bob().id) => store.createGrant(userId, clientId, ['mail:read'], 'https://example.com/mcp');
+    const at = (id, time) => store.db.prepare('UPDATE grants SET created_at = ? WHERE id = ?').run(time, id);
+    assert.deepEqual(await connections(), []);
+
+    store.saveClient({ client_id: 'named', client_name: 'Assistant', client_secret: 'client-secret', redirect_uris: ['https://app.example.com/callback'] });
+    store.saveClient({ client_id: 'unnamed', redirect_uris: ['https://app.example.com/callback'] });
+    const first = grant('named');
+    const tokens = [store.issueTokens(first, 60, 60)];
+    const second = grant('unnamed');
+    tokens.push(store.issueTokens(second, 60, 60));
+    at(first, 1000);
+    at(second, 2000);
+    store.issueTokens(grant('named'), -60, -60);
+    assert.deepEqual(await connections(), [
+      { id: second, application: 'unnamed', connected_at: 2000, renewed_at: null },
+      { id: first, application: 'Assistant', connected_at: 1000, renewed_at: null },
+    ]);
+
+    // In the same second the higher number comes first.
+    at(first, 2000);
+    assert.deepEqual((await connections()).map((c) => c.id), [second, first]);
+
+    const before = Math.floor(Date.now() / 1000);
+    store.touchGrant(first);
+    const renewed = (await connections())[1].renewed_at;
+    assert.ok(Number.isInteger(renewed) && renewed >= before);
+
+    const administrators = grant('named', store.findUser('root').id);
+    tokens.push(store.issueTokens(administrators, 60, 60));
+    await manage(store, { action: 'deactivate', users: ['bob'] });
+    assert.deepEqual((await connections()).map((c) => c.id), [second, first]);
+    assert.deepEqual((await connections('root')).map((c) => c.id), [administrators]);
+
+    const text = JSON.stringify(await manage(store, { action: 'list' }));
+    const hashes = store.db.prepare('SELECT token_hash FROM tokens').all().map((row) => row.token_hash);
+    for (const value of [...hashes, ...tokens.flatMap((t) => [t.access, t.refresh]), 'client-secret', 'mail:read', 'example.com/callback']) {
+      assert.ok(!text.includes(value), value);
+    }
+
+    await save({ user: 'bob', password: 'a new password', accounts: [known('one')] });
+    assert.deepEqual(await connections(), []);
+  });
+
   test('a new password disconnects this user only, a new name disconnects nobody', async () => {
     await save();
     await save({ username: 'carol' });
@@ -346,6 +392,81 @@ describe('manage command', () => {
     updated.saveMailAccount(1, undefined, 'new', { access: 'read', imap });
     assert.deepEqual(updated.listMailAccounts(1).map((a) => a.name), ['two', 'one', 'new']);
     updated.close();
+  });
+
+  test('connections of an earlier version survive, and no id is given twice', () => {
+    const path = join(dir, 'grants.db');
+    const store = new Store(path);
+    store.db.exec("INSERT INTO users (id, username, password_hash, created_at) VALUES (1, 'old', 'x', 1)");
+    store.db.exec(`
+      DROP TABLE grants;
+      CREATE TABLE grants (
+        id INTEGER PRIMARY KEY,
+        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        client_id TEXT NOT NULL,
+        scopes TEXT NOT NULL,
+        resource TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        last_used_at INTEGER
+      );
+    `);
+    const connect = (s) => {
+      const id = s.createGrant(1, 'app', ['mail:read', 'mail:send'], 'https://example.com/mcp');
+      return { id, ...s.issueTokens(id, 60, 60) };
+    };
+    connect(store);
+    const last = connect(store);
+    store.touchGrant(last.id);
+    const before = store.listGrants(1);
+    store.close();
+
+    // The second start finds nothing left to do.
+    new Store(path).close();
+    const updated = new Store(path);
+    assert.equal(before.length, 2);
+    assert.deepEqual(updated.listGrants(1), before);
+    assert.equal(updated.findToken(last.access, 'access').grant.id, last.id);
+    assert.equal(updated.findToken(last.refresh, 'refresh').grant.id, last.id);
+    assert.deepEqual(updated.db.prepare('PRAGMA foreign_key_check').all(), []);
+
+    // Removing a connection still ends its tokens, and its id stays unused.
+    updated.deleteGrant(1, last.id);
+    assert.equal(updated.findToken(last.access, 'access'), undefined);
+    assert.equal(updated.db.prepare('SELECT COUNT(*) AS n FROM tokens WHERE grant_id = ?').get(last.id).n, 0);
+    assert.equal(connect(updated).id, last.id + 1);
+    updated.deleteGrantsOfUser(1);
+    assert.equal(connect(updated).id, last.id + 2);
+    updated.close();
+  });
+
+  test('a start waits for another process that is updating or creating the same database', async () => {
+    const storeUrl = new URL('../dist/http/store.js', import.meta.url).href;
+    const script = `const { Store } = await import(${JSON.stringify(storeUrl)}); console.log('ready'); new Store(process.argv[1]).close();`;
+    // Starts a process, lets it run into the lock and then commits.
+    const startDuring = async (path, other) => {
+      const child = spawn(process.execPath, ['--input-type=module', '-e', script, path]);
+      let errors = '';
+      child.stderr.on('data', (data) => (errors += data));
+      const closed = new Promise((resolve) => child.on('close', resolve));
+      await Promise.race([new Promise((resolve) => child.stdout.once('data', resolve)), closed]);
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      other.exec('COMMIT');
+      other.close();
+      assert.equal(await closed, 0, errors);
+    };
+
+    const updating = join(dir, 'updating.db');
+    const store = new Store(updating);
+    store.db.exec('ALTER TABLE mail_accounts DROP COLUMN position');
+    store.close();
+    const updater = new DatabaseSync(updating);
+    updater.exec('BEGIN IMMEDIATE; ALTER TABLE mail_accounts ADD COLUMN position INTEGER NOT NULL DEFAULT 0');
+
+    const creating = join(dir, 'creating.db');
+    const creator = new DatabaseSync(creating);
+    creator.exec('BEGIN IMMEDIATE; CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)');
+
+    await Promise.all([startDuring(updating, updater), startDuring(creating, creator)]);
   });
 
   test('users of an earlier version stay active', () => {
